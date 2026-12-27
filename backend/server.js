@@ -1,7 +1,9 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const config = require('./config');
 const { connectToDatabase } = require('./db');
+const { router: apiRouter } = require('./routes');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -35,10 +37,21 @@ app.get('/health', (req, res) => {
     : 'local';
 
   res.json({
-    roll_no: '2500321540058',
-    problem: 1,
+    roll_no: config.ROLL_NO,
+    problem: config.PROBLEM,
     commit,
   });
+});
+
+app.use('/api', apiRouter);
+
+// Global error handler returning clean JSON responses
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  return res.status(500).json({ error: err.message || 'Internal server error' });
 });
 
 async function startServer() {
