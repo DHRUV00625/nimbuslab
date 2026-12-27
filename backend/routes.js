@@ -10,6 +10,7 @@ const {
   planRestart,
   validateMigration,
 } = require('./placement');
+const { calculateTenantBill } = require('./billing');
 
 const router = express.Router();
 
@@ -463,6 +464,38 @@ router.get('/events', requireAuth, async (req, res, next) => {
       .toArray();
 
     return res.json({ events });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/**
+ * GET /api/tenants/:id/bill
+ * Computes itemized per-VM and total bill strictly from the event log.
+ */
+router.get('/tenants/:id/bill', requireAuth, async (req, res, next) => {
+  try {
+    const targetTenantId = req.params.id;
+    if (req.user.role !== 'admin' && req.user.tenantId !== targetTenantId) {
+      return res.status(403).json({ error: 'Access denied for this tenant bill' });
+    }
+
+    const db = getDb();
+    const [events, tenantVms] = await Promise.all([
+      db.collection('events').find({ tenantId: targetTenantId }).toArray(),
+      db.collection('vms').find({ tenantId: targetTenantId }).toArray(),
+    ]);
+
+    const vmNameById = new Map(tenantVms.map((v) => [String(v._id), v.name]));
+    const bill = calculateTenantBill(events, { now: new Date() });
+
+    bill.tenantId = targetTenantId;
+    bill.vms = bill.vms.map((item) => ({
+      ...item,
+      vmName: vmNameById.get(item.vmId) || item.vmId,
+    }));
+
+    return res.json(bill);
   } catch (err) {
     return next(err);
   }
