@@ -78,8 +78,10 @@
                   <option value="firstfit">First-Fit (lowest numbered host)</option>
                 </select>
                 <button id="policy-save-btn" class="btn btn-primary" type="button">Apply Policy</button>
+                <button id="consolidate-btn" class="btn btn-warning" type="button">Consolidate Cluster</button>
               </div>
             </div>
+            <div id="consolidation-result" class="consolidation-box hidden"></div>
           </section>
 
           <!-- Physical Hosts Dashboard -->
@@ -92,6 +94,17 @@
               <span id="last-updated" class="muted small"></span>
             </div>
             <div id="hosts-grid" class="hosts-grid"></div>
+          </section>
+
+          <!-- Admin 6-Hour Utilisation Heatmap -->
+          <section id="admin-heatmap-card" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h2>Host Utilisation Heatmap (Last 6 Hours)</h2>
+                <p class="muted">Time-weighted CPU &amp; RAM utilisation computed from the lifecycle event log.</p>
+              </div>
+            </div>
+            <div id="heatmap-wrap" class="table-wrap"></div>
           </section>
 
           <!-- Create VM + VM List Split -->

@@ -16,6 +16,9 @@ const VALID_POLICIES = ['bestfit', 'firstfit'];
 const RATE_VCPU_PER_HOUR = 3;
 const RATE_RAM_GB_PER_HOUR = 0.5;
 
+// Assumed idle power draw per host (used to estimate energy saved by consolidation)
+const ASSUMED_IDLE_HOST_WATTS = 200;
+
 // Catalogue of supported OS images (at least 4)
 const OS_IMAGES = [
   { id: 'ubuntu-24.04', label: 'Ubuntu 24.04 LTS' },
@@ -42,6 +45,7 @@ function buildDefaultHosts() {
       physicalCores: PHYSICAL_CORES_PER_HOST,
       vcpuCapacity: VCPU_PER_HOST,
       ramCapacityGb: RAM_GB_PER_HOST,
+      powerState: 'ON',
     });
   }
   return hosts;
@@ -57,6 +61,7 @@ module.exports = {
   VALID_POLICIES,
   RATE_VCPU_PER_HOUR,
   RATE_RAM_GB_PER_HOUR,
+  ASSUMED_IDLE_HOST_WATTS,
   OS_IMAGES,
   OS_IMAGE_IDS,
   ROLL_NO,

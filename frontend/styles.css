@@ -448,6 +448,43 @@ th {
   margin-top: 0.2rem;
 }
 
+.consolidation-box {
+  margin-top: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.875rem;
+}
+
+.heat-cell {
+  text-align: center;
+  border-radius: 6px;
+  padding: 0.45rem 0.4rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.heat-0 {
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+
+.heat-low {
+  background: #064e3b;
+  color: #a7f3d0;
+}
+
+.heat-med {
+  background: #78350f;
+  color: #fde68a;
+}
+
+.heat-high {
+  background: #7f1d1d;
+  color: #fecaca;
+}
+
 @media (max-width: 900px) {
   .two-col {
     grid-template-columns: 1fr;

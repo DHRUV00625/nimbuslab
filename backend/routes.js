@@ -9,8 +9,10 @@ const {
   selectHost,
   planRestart,
   validateMigration,
+  planConsolidation,
 } = require('./placement');
 const { calculateTenantBill } = require('./billing');
+const { buildHostUtilizationHeatmap } = require('./heatmap');
 
 const router = express.Router();
 
@@ -173,7 +175,7 @@ router.get('/hosts', requireAuth, async (req, res, next) => {
           status: vm.status,
         }));
 
-      return { ...host, vms: hostVms };
+      return { ...host, powerState: host.powerState || 'ON', vms: hostVms };
     });
 
     return res.json({ hosts: result });
@@ -246,6 +248,13 @@ router.post('/vms', requireAuth, async (req, res, next) => {
 
       const insertRes = await db.collection('vms').insertOne(vmDoc, { session });
       const vmId = String(insertRes.insertedId);
+
+      // Wake powered-off host if placement selected it
+      await db.collection('hosts').updateOne(
+        { _id: placement.host._id },
+        { $set: { powerState: 'ON' } },
+        { session }
+      );
 
       await db.collection('events').insertOne(
         {
@@ -385,6 +394,11 @@ router.patch('/vms/:id', requireAuth, async (req, res, next) => {
           { $set: { status: 'Running', hostId: plan.host._id, updatedAt: now } },
           { session }
         );
+        await db.collection('hosts').updateOne(
+          { _id: plan.host._id },
+          { $set: { powerState: 'ON' } },
+          { session }
+        );
         await db.collection('events').insertOne(
           {
             vmId: vmIdStr,
@@ -421,6 +435,11 @@ router.patch('/vms/:id', requireAuth, async (req, res, next) => {
       await db.collection('vms').updateOne(
         { _id: vmObjectId },
         { $set: { hostId: targetHostId, updatedAt: now } },
+        { session }
+      );
+      await db.collection('hosts').updateOne(
+        { _id: targetHostId },
+        { $set: { powerState: 'ON' } },
         { session }
       );
       await db.collection('events').insertOne(
@@ -496,6 +515,102 @@ router.get('/tenants/:id/bill', requireAuth, async (req, res, next) => {
     }));
 
     return res.json(bill);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/**
+ * POST /api/admin/consolidate (admin only)
+ * Packs Running VMs off the least-used hosts when all VMs on a host fit elsewhere,
+ * powers off empty hosts, logs every migration, and reports estimated energy saved.
+ */
+router.post('/admin/consolidate', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const outcome = await runInClusterTransaction(async (db, session) => {
+      const [hosts, runningVms] = await Promise.all([
+        db.collection('hosts').find({}, { session }).toArray(),
+        db.collection('vms').find({ status: 'Running' }, { session }).toArray(),
+      ]);
+
+      const plan = planConsolidation(hosts, runningVms);
+      const now = new Date();
+
+      for (const m of plan.migrations) {
+        await db.collection('vms').updateOne(
+          { _id: new ObjectId(m.vmId) },
+          { $set: { hostId: m.toHost, updatedAt: now } },
+          { session }
+        );
+        await db.collection('events').insertOne(
+          {
+            vmId: m.vmId,
+            tenantId: m.tenantId,
+            action: 'MIGRATE',
+            vcpu: m.vcpu,
+            ram: m.ram,
+            fromHost: m.fromHost,
+            toHost: m.toHost,
+            timestamp: now,
+          },
+          { session }
+        );
+      }
+
+      if (plan.poweredOffHosts.length > 0) {
+        await db.collection('hosts').updateMany(
+          { _id: { $in: plan.poweredOffHosts } },
+          { $set: { powerState: 'OFF' } },
+          { session }
+        );
+      }
+      if (plan.activeHosts.length > 0) {
+        await db.collection('hosts').updateMany(
+          { _id: { $in: plan.activeHosts } },
+          { $set: { powerState: 'ON' } },
+          { session }
+        );
+      }
+
+      const wattsSaved = plan.poweredOffHosts.length * config.ASSUMED_IDLE_HOST_WATTS;
+      const kwhPerDaySaved = Math.round(((wattsSaved * 24) / 1000) * 100) / 100;
+
+      return {
+        migrationsCount: plan.migrations.length,
+        migrations: plan.migrations,
+        poweredOffHosts: plan.poweredOffHosts,
+        activeHosts: plan.activeHosts,
+        wattsSaved,
+        kwhPerDaySaved,
+        assumedIdleHostWatts: config.ASSUMED_IDLE_HOST_WATTS,
+        assumptionNote: `Assumed ${config.ASSUMED_IDLE_HOST_WATTS} W per idle host`,
+      };
+    });
+
+    return res.json(outcome);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/**
+ * GET /api/admin/heatmap (admin only)
+ * Computes 6-hour host utilisation heatmap from the event log.
+ */
+router.get('/admin/heatmap', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const db = getDb();
+    const [hosts, events] = await Promise.all([
+      db.collection('hosts').find({}).toArray(),
+      db.collection('events').find({}).sort({ timestamp: 1 }).toArray(),
+    ]);
+
+    const heatmap = buildHostUtilizationHeatmap(hosts, events, {
+      now: new Date(),
+      hours: 6,
+    });
+
+    return res.json(heatmap);
   } catch (err) {
     return next(err);
   }

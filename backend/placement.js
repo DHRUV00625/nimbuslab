@@ -129,9 +129,108 @@ function validateMigration(hostStates, vm, targetHostId) {
   return { ok: true, targetHost: target, reason: null };
 }
 
+/**
+ * Plans cluster consolidation:
+ * Moves Running VMs off the least-used hosts onto other active hosts ONLY when
+ * ALL Running VMs on that source host fit elsewhere. Empty hosts are marked OFF.
+ */
+function planConsolidation(hosts, runningVms) {
+  const states = computeHostStates(hosts, runningVms).map((h) => ({
+    ...h,
+    vms: runningVms.filter((vm) => vm.hostId === h._id && vm.status === 'Running'),
+    markedOff: false,
+  }));
+
+  // Sort non-empty hosts from least used RAM (then vCPU) to most used
+  const candidates = states
+    .filter((h) => h.vms.length > 0)
+    .sort((a, b) => {
+      if (a.usedRamGb !== b.usedRamGb) return a.usedRamGb - b.usedRamGb;
+      if (a.usedVcpu !== b.usedVcpu) return a.usedVcpu - b.usedVcpu;
+      return b.number - a.number;
+    });
+
+  const migrations = [];
+
+  for (const src of candidates) {
+    if (src.vms.length === 0) continue;
+
+    // Try placing all VMs from src onto other non-off hosts (best-fit)
+    const activeTargets = states.filter(
+      (h) => h._id !== src._id && !h.markedOff && h.vms.length > 0
+    );
+
+    const tentativeMoves = [];
+    let allFit = true;
+
+    for (const vm of src.vms) {
+      const { host: target } = selectHost(
+        activeTargets,
+        { vcpu: vm.vcpu, ram: vm.ram },
+        'bestfit'
+      );
+
+      if (!target) {
+        allFit = false;
+        break;
+      }
+
+      // Apply tentatively so subsequent VMs from src see updated free capacity
+      target.usedVcpu += vm.vcpu;
+      target.freeVcpu -= vm.vcpu;
+      target.usedRamGb += vm.ram;
+      target.freeRamGb -= vm.ram;
+      tentativeMoves.push({ vm, fromHost: src._id, toHost: target._id, target });
+    }
+
+    if (allFit) {
+      for (const move of tentativeMoves) {
+        move.target.vms.push({ ...move.vm, hostId: move.toHost });
+        migrations.push({
+          vmId: String(move.vm._id),
+          vmName: move.vm.name,
+          tenantId: move.vm.tenantId,
+          vcpu: move.vm.vcpu,
+          ram: move.vm.ram,
+          fromHost: move.fromHost,
+          toHost: move.toHost,
+        });
+      }
+      src.vms = [];
+      src.usedVcpu = 0;
+      src.freeVcpu = src.vcpuCapacity;
+      src.usedRamGb = 0;
+      src.freeRamGb = src.ramCapacityGb;
+      src.markedOff = true;
+    } else {
+      // Roll back tentative capacity changes on targets
+      for (const move of tentativeMoves) {
+        move.target.usedVcpu -= move.vm.vcpu;
+        move.target.freeVcpu += move.vm.vcpu;
+        move.target.usedRamGb -= move.vm.ram;
+        move.target.freeRamGb += move.vm.ram;
+      }
+    }
+  }
+
+  const poweredOffHosts = states
+    .filter((h) => h.vms.length === 0)
+    .map((h) => h._id);
+  const activeHosts = states
+    .filter((h) => h.vms.length > 0)
+    .map((h) => h._id);
+
+  return {
+    migrations,
+    poweredOffHosts,
+    activeHosts,
+  };
+}
+
 module.exports = {
   computeHostStates,
   selectHost,
   planRestart,
   validateMigration,
+  planConsolidation,
 };

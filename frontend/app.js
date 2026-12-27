@@ -30,6 +30,10 @@ const els = {
   adminPolicyCard: document.getElementById('admin-policy-card'),
   policySelect: document.getElementById('policy-select'),
   policySaveBtn: document.getElementById('policy-save-btn'),
+  consolidateBtn: document.getElementById('consolidate-btn'),
+  consolidationResult: document.getElementById('consolidation-result'),
+  adminHeatmapCard: document.getElementById('admin-heatmap-card'),
+  heatmapWrap: document.getElementById('heatmap-wrap'),
   hostsGrid: document.getElementById('hosts-grid'),
   lastUpdated: document.getElementById('last-updated'),
   createVmForm: document.getElementById('create-vm-form'),
@@ -143,6 +147,7 @@ function renderAuthState() {
   const isAdmin = currentUser.role === 'admin';
   els.userBadge.textContent = `${currentUser.username} (${currentUser.role})`;
   els.adminPolicyCard.classList.toggle('hidden', !isAdmin);
+  els.adminHeatmapCard.classList.toggle('hidden', !isAdmin);
   els.adminBillSelector.classList.toggle('hidden', !isAdmin);
 
   loadAllData();
@@ -182,7 +187,10 @@ function renderHosts(hosts) {
         <div class="host-card">
           <div class="host-title">
             <strong>${escapeHtml(h.name)}</strong>
-            <span class="badge badge-muted">${escapeHtml(h.physicalCores)} cores</span>
+            <div class="policy-controls">
+              <span class="badge ${h.powerState === 'OFF' ? 'badge-terminated' : 'badge-running'}">${escapeHtml(h.powerState || 'ON')}</span>
+              <span class="badge badge-muted">${escapeHtml(h.physicalCores)} cores</span>
+            </div>
           </div>
           <div class="meter">
             <div class="meter-label">
@@ -382,6 +390,50 @@ function renderEvents(events) {
   `;
 }
 
+function heatClass(pct) {
+  if (pct <= 0) return 'heat-0';
+  if (pct < 50) return 'heat-low';
+  if (pct < 80) return 'heat-med';
+  return 'heat-high';
+}
+
+function renderHeatmap(heatmap) {
+  if (!heatmap || !heatmap.buckets || !heatmap.hosts) return;
+
+  const headers = heatmap.buckets
+    .map((b) => `<th>${escapeHtml(b.label)}</th>`)
+    .join('');
+
+  const rows = heatmap.hosts
+    .map((host) => {
+      const cells = host.cells
+        .map(
+          (c) => `
+          <td>
+            <div class="heat-cell ${heatClass(c.maxPct)}" title="CPU: ${escapeHtml(c.cpuPct)}% | RAM: ${escapeHtml(c.ramPct)}%">
+              ${escapeHtml(c.maxPct)}%
+              <div class="muted small">C:${escapeHtml(c.cpuPct)} R:${escapeHtml(c.ramPct)}</div>
+            </div>
+          </td>`
+        )
+        .join('');
+      return `<tr><td><strong>${escapeHtml(host.hostName)}</strong></td>${cells}</tr>`;
+    })
+    .join('');
+
+  els.heatmapWrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Host</th>
+          ${headers}
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
 function populateOsOptions(osImages) {
   if (!osImages || els.vmOs.options.length > 0) return;
   els.vmOs.innerHTML = osImages
@@ -402,13 +454,20 @@ async function loadAllData() {
         ? els.billTenantSelect.value
         : currentUser.tenantId;
 
-    const [settings, hostsRes, vmsRes, eventsRes, billRes] = await Promise.all([
+    const isAdmin = currentUser.role === 'admin';
+    const requests = [
       apiFetch('/api/settings'),
       apiFetch('/api/hosts'),
       apiFetch('/api/vms'),
       apiFetch('/api/events'),
       apiFetch(`/api/tenants/${encodeURIComponent(billTenant)}/bill`),
-    ]);
+    ];
+    if (isAdmin) {
+      requests.push(apiFetch('/api/admin/heatmap'));
+    }
+
+    const [settings, hostsRes, vmsRes, eventsRes, billRes, heatmapRes] =
+      await Promise.all(requests);
 
     els.policyBadge.textContent = `Policy: ${settings.placementPolicy}`;
     els.policySelect.value = settings.placementPolicy;
@@ -418,6 +477,9 @@ async function loadAllData() {
     renderVms(vmsRes.vms || [], hostsRes.hosts || []);
     renderEvents(eventsRes.events || []);
     renderBill(billRes);
+    if (isAdmin && heatmapRes) {
+      renderHeatmap(heatmapRes);
+    }
 
     els.lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
@@ -471,6 +533,28 @@ els.policySaveBtn.addEventListener('click', async () => {
       body: JSON.stringify({ placementPolicy }),
     });
     showAlert(`Placement policy updated to ${placementPolicy}`, 'success');
+    await loadAllData();
+  } catch (err) {
+    showAlert(err.message, 'error');
+  }
+});
+
+els.consolidateBtn.addEventListener('click', async () => {
+  hideAlert();
+  try {
+    const res = await apiFetch('/api/admin/consolidate', { method: 'POST' });
+    const offList = res.poweredOffHosts.length
+      ? res.poweredOffHosts.map(escapeHtml).join(', ')
+      : 'none';
+    els.consolidationResult.innerHTML = `
+      <strong>Consolidation complete:</strong>
+      ${escapeHtml(res.migrationsCount)} migration(s) performed ·
+      Powered off hosts: <code>${offList}</code> ·
+      Energy saved: <strong>${escapeHtml(res.wattsSaved)} W</strong> (${escapeHtml(res.kwhPerDaySaved)} kWh/day)
+      <span class="muted">(${escapeHtml(res.assumptionNote)})</span>
+    `;
+    els.consolidationResult.classList.remove('hidden');
+    showAlert(`Consolidated cluster (${res.migrationsCount} migrations)`, 'success');
     await loadAllData();
   } catch (err) {
     showAlert(err.message, 'error');
