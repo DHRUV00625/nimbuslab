@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NimbusLab — Mini IaaS Console</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>NimbusLab</h1>
+        <p class="subtitle">Mini IaaS Console · Problem 1</p>
+      </header>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Backend Health Check</h2>
+          <button id="check-health-btn" type="button">Check /health</button>
+        </div>
+        <p class="endpoint">
+          Target: <code id="api-url-display"></code>
+        </p>
+        <div id="health-status" class="status">Checking...</div>
+        <pre id="health-output" class="output">{}</pre>
+      </section>
+    </main>
+
+    <script src="config.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
