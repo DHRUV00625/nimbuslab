@@ -7,22 +7,168 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <main class="container">
-      <header class="header">
-        <h1>NimbusLab</h1>
-        <p class="subtitle">Mini IaaS Console · Problem 1</p>
-      </header>
-
-      <section class="card">
-        <div class="card-header">
-          <h2>Backend Health Check</h2>
-          <button id="check-health-btn" type="button">Check /health</button>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-logo">☁️</span>
+          <div>
+            <h1>NimbusLab</h1>
+            <p class="subtitle">Mini IaaS Console · Problem 1</p>
+          </div>
         </div>
-        <p class="endpoint">
-          Target: <code id="api-url-display"></code>
-        </p>
-        <div id="health-status" class="status">Checking...</div>
-        <pre id="health-output" class="output">{}</pre>
+        <div id="user-bar" class="user-bar hidden">
+          <span id="user-badge" class="badge"></span>
+          <span id="policy-badge" class="badge badge-muted"></span>
+          <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+          <button id="logout-btn" class="btn btn-ghost" type="button">Logout</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Slow-request / Render cold-start banner -->
+      <div id="waking-banner" class="banner banner-info hidden" role="status">
+        Waking up the server, about a minute...
+      </div>
+
+      <!-- Server error / success feedback banner -->
+      <div id="alert-banner" class="banner hidden" role="alert">
+        <span id="alert-message"></span>
+        <button id="alert-close" class="btn-icon" type="button" aria-label="Dismiss">&times;</button>
+      </div>
+
+      <!-- Login View -->
+      <section id="login-view" class="card login-card">
+        <h2>Sign In to NimbusLab</h2>
+        <p class="muted">Use your admin or tenant credentials to access the IaaS console.</p>
+        <form id="login-form" class="form-stack">
+          <label class="field">
+            <span>Username</span>
+            <input id="login-username" type="text" required autocomplete="username" placeholder="admin, tenant1, or tenant2" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="login-password" type="password" required autocomplete="current-password" />
+          </label>
+          <button id="login-submit" class="btn btn-primary" type="submit">Sign In</button>
+        </form>
+      </section>
+
+      <!-- Authenticated Console View -->
+      <section id="console-view" class="hidden">
+        <!-- Navigation Tabs -->
+        <nav class="tabs" aria-label="Console Sections">
+          <button class="tab active" data-tab="dashboard" type="button">Hosts &amp; VMs</button>
+          <button class="tab" data-tab="billing" type="button">Billing</button>
+          <button class="tab" data-tab="events" type="button">Event Log</button>
+        </nav>
+
+        <!-- TAB 1: Hosts, Policy, Create VM, VM List -->
+        <div id="tab-dashboard" class="tab-panel">
+          <!-- Admin Policy Control -->
+          <section id="admin-policy-card" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h2>Cluster Placement Policy</h2>
+                <p class="muted">Controls how new VMs and auto-migrated restarts are placed across hosts.</p>
+              </div>
+              <div class="policy-controls">
+                <select id="policy-select" aria-label="Placement Policy">
+                  <option value="bestfit">Best-Fit (least free RAM left)</option>
+                  <option value="firstfit">First-Fit (lowest numbered host)</option>
+                </select>
+                <button id="policy-save-btn" class="btn btn-primary" type="button">Apply Policy</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Physical Hosts Dashboard -->
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2>Physical Hosts Pool</h2>
+                <p class="muted">4 hosts · 16 physical cores (24 vCPU @ 1.5x overcommit) · 32 GB RAM each</p>
+              </div>
+              <span id="last-updated" class="muted small"></span>
+            </div>
+            <div id="hosts-grid" class="hosts-grid"></div>
+          </section>
+
+          <!-- Create VM + VM List Split -->
+          <div class="two-col">
+            <section class="card">
+              <h2>Create Virtual Machine</h2>
+              <p class="muted">Placed automatically using the active cluster policy.</p>
+              <form id="create-vm-form" class="form-stack">
+                <label class="field">
+                  <span>VM Name</span>
+                  <input id="vm-name" type="text" required placeholder="e.g. python-lab-1" />
+                </label>
+                <div class="form-row">
+                  <label class="field">
+                    <span>vCPU (cores)</span>
+                    <input id="vm-vcpu" type="number" min="1" step="1" value="2" required />
+                  </label>
+                  <label class="field">
+                    <span>RAM (GB)</span>
+                    <input id="vm-ram" type="number" min="1" step="1" value="4" required />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>OS Image</span>
+                  <select id="vm-os" required></select>
+                </label>
+                <button id="create-vm-btn" class="btn btn-primary" type="submit">Launch VM</button>
+              </form>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Virtual Machines</h2>
+                  <p class="muted">Stopped VMs keep their host affinity and use 0 CPU/RAM.</p>
+                </div>
+              </div>
+              <div id="vms-container" class="table-wrap"></div>
+            </section>
+          </div>
+        </div>
+
+        <!-- TAB 2: Billing -->
+        <div id="tab-billing" class="tab-panel hidden">
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2>Metering &amp; Billing</h2>
+                <p class="muted">Calculated strictly from Running periods in the event log (₹3/vCPU-hr + ₹0.50/GB-hr).</p>
+              </div>
+              <div id="admin-bill-selector" class="policy-controls hidden">
+                <label for="bill-tenant-select" class="muted small">Tenant:</label>
+                <select id="bill-tenant-select">
+                  <option value="tenant-1">tenant-1</option>
+                  <option value="tenant-2">tenant-2</option>
+                  <option value="admin">admin</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="bill-summary" class="stats-row"></div>
+            <div id="bill-table-wrap" class="table-wrap"></div>
+          </section>
+        </div>
+
+        <!-- TAB 3: Event Log -->
+        <div id="tab-events" class="tab-panel hidden">
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2>Lifecycle Event Log</h2>
+                <p class="muted">Immutable audit trail of create, start, stop, terminate, and migrate events.</p>
+              </div>
+            </div>
+            <div id="events-table-wrap" class="table-wrap"></div>
+          </section>
+        </div>
       </section>
     </main>
 

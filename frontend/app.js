@@ -1,37 +1,530 @@
 const { API_BASE_URL } = window.NIMBUSLAB_CONFIG;
 
-const apiUrlDisplay = document.getElementById('api-url-display');
-const healthStatus = document.getElementById('health-status');
-const healthOutput = document.getElementById('health-output');
-const checkHealthBtn = document.getElementById('check-health-btn');
+const TOKEN_KEY = 'nimbuslab_token';
+const USER_KEY = 'nimbuslab_user';
+const REFRESH_INTERVAL_MS = 10000;
+const SLOW_REQUEST_MS = 2500;
 
-const healthUrl = `${API_BASE_URL}/health`;
-apiUrlDisplay.textContent = healthUrl;
+let authToken = localStorage.getItem(TOKEN_KEY) || null;
+let currentUser = JSON.parse(localStorage.getItem(USER_KEY) || 'null');
+let activeTab = 'dashboard';
+let refreshTimerId = null;
+let isRefreshing = false;
+let inFlightSlowRequests = 0;
+
+const els = {
+  wakingBanner: document.getElementById('waking-banner'),
+  alertBanner: document.getElementById('alert-banner'),
+  alertMessage: document.getElementById('alert-message'),
+  alertClose: document.getElementById('alert-close'),
+  userBar: document.getElementById('user-bar'),
+  userBadge: document.getElementById('user-badge'),
+  policyBadge: document.getElementById('policy-badge'),
+  refreshBtn: document.getElementById('refresh-btn'),
+  logoutBtn: document.getElementById('logout-btn'),
+  loginView: document.getElementById('login-view'),
+  loginForm: document.getElementById('login-form'),
+  loginUsername: document.getElementById('login-username'),
+  loginPassword: document.getElementById('login-password'),
+  consoleView: document.getElementById('console-view'),
+  adminPolicyCard: document.getElementById('admin-policy-card'),
+  policySelect: document.getElementById('policy-select'),
+  policySaveBtn: document.getElementById('policy-save-btn'),
+  hostsGrid: document.getElementById('hosts-grid'),
+  lastUpdated: document.getElementById('last-updated'),
+  createVmForm: document.getElementById('create-vm-form'),
+  vmName: document.getElementById('vm-name'),
+  vmVcpu: document.getElementById('vm-vcpu'),
+  vmRam: document.getElementById('vm-ram'),
+  vmOs: document.getElementById('vm-os'),
+  vmsContainer: document.getElementById('vms-container'),
+  adminBillSelector: document.getElementById('admin-bill-selector'),
+  billTenantSelect: document.getElementById('bill-tenant-select'),
+  billSummary: document.getElementById('bill-summary'),
+  billTableWrap: document.getElementById('bill-table-wrap'),
+  eventsTableWrap: document.getElementById('events-table-wrap'),
+};
 
 /**
- * Fetches GET /health from the backend and renders the JSON response.
+ * Escapes HTML special characters in any user- or server-provided string
+ * before interpolating into HTML templates to prevent XSS.
  */
-async function checkHealth() {
-  healthStatus.textContent = 'Checking...';
-  healthStatus.className = 'status';
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showAlert(message, type = 'error') {
+  els.alertMessage.textContent = message;
+  els.alertBanner.className = `banner ${type === 'success' ? 'banner-success' : 'banner-error'}`;
+  els.alertBanner.classList.remove('hidden');
+}
+
+function hideAlert() {
+  els.alertBanner.classList.add('hidden');
+}
+
+/**
+ * Fetch wrapper that attaches the JWT, shows the waking-up banner on slow
+ * first requests (> 2.5s), and extracts clear server error messages.
+ */
+async function apiFetch(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+
+  let markedSlow = false;
+  const slowTimer = setTimeout(() => {
+    markedSlow = true;
+    inFlightSlowRequests += 1;
+    els.wakingBanner.classList.remove('hidden');
+  }, SLOW_REQUEST_MS);
 
   try {
-    const res = await fetch(healthUrl);
-    const data = await res.json();
+    const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+    const data = await res.json().catch(() => ({}));
 
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+    if (res.status === 401 && authToken) {
+      logout();
+      throw new Error(data.error || 'Session expired. Please sign in again.');
     }
 
-    healthStatus.textContent = 'Healthy (200 OK)';
-    healthStatus.className = 'status ok';
-    healthOutput.textContent = JSON.stringify(data, null, 2);
-  } catch (err) {
-    healthStatus.textContent = `Error: ${err.message}`;
-    healthStatus.className = 'status error';
-    healthOutput.textContent = JSON.stringify({ error: err.message }, null, 2);
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+
+    return data;
+  } finally {
+    clearTimeout(slowTimer);
+    if (markedSlow) {
+      inFlightSlowRequests = Math.max(0, inFlightSlowRequests - 1);
+      if (inFlightSlowRequests === 0) {
+        els.wakingBanner.classList.add('hidden');
+      }
+    }
   }
 }
 
-checkHealthBtn.addEventListener('click', checkHealth);
-checkHealth();
+function saveSession(token, user) {
+  authToken = token;
+  currentUser = user;
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+function logout() {
+  authToken = null;
+  currentUser = null;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+  if (refreshTimerId) {
+    clearInterval(refreshTimerId);
+    refreshTimerId = null;
+  }
+  renderAuthState();
+}
+
+function renderAuthState() {
+  const loggedIn = Boolean(authToken && currentUser);
+  els.loginView.classList.toggle('hidden', loggedIn);
+  els.consoleView.classList.toggle('hidden', !loggedIn);
+  els.userBar.classList.toggle('hidden', !loggedIn);
+
+  if (!loggedIn) return;
+
+  const isAdmin = currentUser.role === 'admin';
+  els.userBadge.textContent = `${currentUser.username} (${currentUser.role})`;
+  els.adminPolicyCard.classList.toggle('hidden', !isAdmin);
+  els.adminBillSelector.classList.toggle('hidden', !isAdmin);
+
+  loadAllData();
+  if (!refreshTimerId) {
+    refreshTimerId = setInterval(() => {
+      if (authToken) loadAllData();
+    }, REFRESH_INTERVAL_MS);
+  }
+}
+
+function barClass(pct) {
+  if (pct >= 90) return 'full';
+  if (pct >= 70) return 'high';
+  return '';
+}
+
+function renderHosts(hosts) {
+  const html = hosts
+    .map((h) => {
+      const vcpuPct = h.vcpuCapacity ? Math.round((h.usedVcpu / h.vcpuCapacity) * 100) : 0;
+      const ramPct = h.ramCapacityGb ? Math.round((h.usedRamGb / h.ramCapacityGb) * 100) : 0;
+
+      const vmListHtml =
+        h.vms && h.vms.length > 0
+          ? h.vms
+              .map(
+                (vm) => `
+              <div class="host-vm-pill">
+                <span>${escapeHtml(vm.name)} <span class="muted">(${escapeHtml(vm.tenantId)})</span></span>
+                <span>${escapeHtml(vm.vcpu)} vCPU · ${escapeHtml(vm.ram)} GB</span>
+              </div>`
+              )
+              .join('')
+          : '<div class="muted small">No running VMs</div>';
+
+      return `
+        <div class="host-card">
+          <div class="host-title">
+            <strong>${escapeHtml(h.name)}</strong>
+            <span class="badge badge-muted">${escapeHtml(h.physicalCores)} cores</span>
+          </div>
+          <div class="meter">
+            <div class="meter-label">
+              <span>vCPU (Virtual Cap: ${escapeHtml(h.vcpuCapacity)})</span>
+              <span>${escapeHtml(h.usedVcpu)} used / ${escapeHtml(h.freeVcpu)} free</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill ${barClass(vcpuPct)}" style="width: ${vcpuPct}%"></div>
+            </div>
+          </div>
+          <div class="meter">
+            <div class="meter-label">
+              <span>RAM (Cap: ${escapeHtml(h.ramCapacityGb)} GB)</span>
+              <span>${escapeHtml(h.usedRamGb)} used / ${escapeHtml(h.freeRamGb)} free GB</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill ${barClass(ramPct)}" style="width: ${ramPct}%"></div>
+            </div>
+          </div>
+          <div class="host-vms">
+            <div class="muted small">Running VMs (${h.vms ? h.vms.length : 0})</div>
+            ${vmListHtml}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  els.hostsGrid.innerHTML = html;
+}
+
+function renderVms(vms, hosts) {
+  if (!vms.length) {
+    els.vmsContainer.innerHTML = '<p class="muted">No VMs created yet.</p>';
+    return;
+  }
+
+  const isAdmin = currentUser?.role === 'admin';
+  const hostIds = hosts.map((h) => h._id);
+
+  const rows = vms
+    .map((vm) => {
+      const id = escapeHtml(vm._id);
+      const statusLower = String(vm.status || '').toLowerCase();
+      const badgeClass =
+        statusLower === 'running'
+          ? 'badge-running'
+          : statusLower === 'stopped'
+          ? 'badge-stopped'
+          : 'badge-terminated';
+
+      let actionsHtml = '';
+      if (vm.status === 'Running') {
+        actionsHtml += `<button class="btn btn-sm btn-warning" data-vm-action="stop" data-vm-id="${id}" type="button">Stop</button>`;
+        actionsHtml += `<button class="btn btn-sm btn-danger" data-vm-action="terminate" data-vm-id="${id}" type="button">Terminate</button>`;
+        if (isAdmin) {
+          const targets = hostIds
+            .filter((hid) => hid !== vm.hostId)
+            .map((hid) => `<option value="${escapeHtml(hid)}">${escapeHtml(hid)}</option>`)
+            .join('');
+          actionsHtml += `
+            <select class="migrate-select" data-migrate-select="${id}" aria-label="Target host">${targets}</select>
+            <button class="btn btn-sm btn-secondary" data-vm-action="migrate" data-vm-id="${id}" type="button">Migrate</button>
+          `;
+        }
+      } else if (vm.status === 'Stopped') {
+        actionsHtml += `<button class="btn btn-sm btn-success" data-vm-action="start" data-vm-id="${id}" type="button">Start</button>`;
+        actionsHtml += `<button class="btn btn-sm btn-danger" data-vm-action="terminate" data-vm-id="${id}" type="button">Terminate</button>`;
+      } else {
+        actionsHtml = '<span class="muted small">Terminated</span>';
+      }
+
+      return `
+        <tr>
+          <td><strong>${escapeHtml(vm.name)}</strong></td>
+          ${isAdmin ? `<td>${escapeHtml(vm.tenantId)}</td>` : ''}
+          <td>${escapeHtml(vm.osImage)}</td>
+          <td>${escapeHtml(vm.vcpu)} vCPU / ${escapeHtml(vm.ram)} GB</td>
+          <td>${escapeHtml(vm.hostId)}</td>
+          <td><span class="badge ${badgeClass}">${escapeHtml(vm.status)}</span></td>
+          <td class="actions-cell">${actionsHtml}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  els.vmsContainer.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          ${isAdmin ? '<th>Tenant</th>' : ''}
+          <th>OS Image</th>
+          <th>Size</th>
+          <th>Host</th>
+          <th>Status</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function renderBill(bill) {
+  els.billSummary.innerHTML = `
+    <div class="stat-box">
+      <div class="stat-label">Tenant</div>
+      <div class="stat-value">${escapeHtml(bill.tenantId)}</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-label">Total vCPU-Hours</div>
+      <div class="stat-value">${escapeHtml(bill.totalVcpuHours)}</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-label">Total RAM GB-Hours</div>
+      <div class="stat-value">${escapeHtml(bill.totalRamGbHours)}</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-label">Total Bill</div>
+      <div class="stat-value">₹${Number(bill.totalCost || 0).toFixed(2)}</div>
+    </div>
+  `;
+
+  if (!bill.vms || bill.vms.length === 0) {
+    els.billTableWrap.innerHTML = '<p class="muted">No billable VM usage recorded yet.</p>';
+    return;
+  }
+
+  const rows = bill.vms
+    .map(
+      (item) => `
+      <tr>
+        <td><strong>${escapeHtml(item.vmName)}</strong></td>
+        <td>${escapeHtml(item.periodsCount)}</td>
+        <td>${escapeHtml(item.runningHours)} hrs</td>
+        <td>${escapeHtml(item.vcpuHours)}</td>
+        <td>${escapeHtml(item.ramGbHours)}</td>
+        <td><strong>₹${Number(item.cost || 0).toFixed(2)}</strong></td>
+      </tr>
+    `
+    )
+    .join('');
+
+  els.billTableWrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>VM</th>
+          <th>Running Periods</th>
+          <th>Running Hours</th>
+          <th>vCPU-Hours</th>
+          <th>RAM GB-Hours</th>
+          <th>Cost</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function renderEvents(events) {
+  if (!events.length) {
+    els.eventsTableWrap.innerHTML = '<p class="muted">No lifecycle events recorded yet.</p>';
+    return;
+  }
+
+  const rows = events
+    .map(
+      (ev) => `
+      <tr>
+        <td>${escapeHtml(new Date(ev.timestamp).toLocaleString())}</td>
+        <td><span class="badge badge-muted">${escapeHtml(ev.action)}</span></td>
+        <td>${escapeHtml(ev.tenantId)}</td>
+        <td><code>${escapeHtml(ev.vmId)}</code></td>
+        <td>${escapeHtml(ev.vcpu)} vCPU / ${escapeHtml(ev.ram)} GB</td>
+        <td>${escapeHtml(ev.fromHost || '—')} → ${escapeHtml(ev.toHost || '—')}</td>
+      </tr>
+    `
+    )
+    .join('');
+
+  els.eventsTableWrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th>
+          <th>Action</th>
+          <th>Tenant</th>
+          <th>VM ID</th>
+          <th>Resources</th>
+          <th>Host Transition</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function populateOsOptions(osImages) {
+  if (!osImages || els.vmOs.options.length > 0) return;
+  els.vmOs.innerHTML = osImages
+    .map(
+      (img) =>
+        `<option value="${escapeHtml(img.id)}">${escapeHtml(img.label)}</option>`
+    )
+    .join('');
+}
+
+async function loadAllData() {
+  if (!authToken || isRefreshing) return;
+  isRefreshing = true;
+
+  try {
+    const billTenant =
+      currentUser.role === 'admin'
+        ? els.billTenantSelect.value
+        : currentUser.tenantId;
+
+    const [settings, hostsRes, vmsRes, eventsRes, billRes] = await Promise.all([
+      apiFetch('/api/settings'),
+      apiFetch('/api/hosts'),
+      apiFetch('/api/vms'),
+      apiFetch('/api/events'),
+      apiFetch(`/api/tenants/${encodeURIComponent(billTenant)}/bill`),
+    ]);
+
+    els.policyBadge.textContent = `Policy: ${settings.placementPolicy}`;
+    els.policySelect.value = settings.placementPolicy;
+    populateOsOptions(settings.osImages);
+
+    renderHosts(hostsRes.hosts || []);
+    renderVms(vmsRes.vms || [], hostsRes.hosts || []);
+    renderEvents(eventsRes.events || []);
+    renderBill(billRes);
+
+    els.lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+  } catch (err) {
+    showAlert(err.message, 'error');
+  } finally {
+    isRefreshing = false;
+  }
+}
+
+// Event Listeners
+els.alertClose.addEventListener('click', hideAlert);
+els.logoutBtn.addEventListener('click', logout);
+els.refreshBtn.addEventListener('click', loadAllData);
+els.billTenantSelect.addEventListener('change', loadAllData);
+
+document.querySelectorAll('.tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-panel').forEach((panel) => {
+      panel.classList.toggle('hidden', panel.id !== `tab-${activeTab}`);
+    });
+  });
+});
+
+els.loginForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert();
+  try {
+    const data = await apiFetch('/api/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: els.loginUsername.value.trim(),
+        password: els.loginPassword.value,
+      }),
+    });
+    saveSession(data.token, data.user);
+    els.loginForm.reset();
+    renderAuthState();
+  } catch (err) {
+    showAlert(err.message, 'error');
+  }
+});
+
+els.policySaveBtn.addEventListener('click', async () => {
+  hideAlert();
+  try {
+    const placementPolicy = els.policySelect.value;
+    await apiFetch('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ placementPolicy }),
+    });
+    showAlert(`Placement policy updated to ${placementPolicy}`, 'success');
+    await loadAllData();
+  } catch (err) {
+    showAlert(err.message, 'error');
+  }
+});
+
+els.createVmForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  hideAlert();
+  try {
+    const payload = {
+      name: els.vmName.value.trim(),
+      vcpu: Number(els.vmVcpu.value),
+      ram: Number(els.vmRam.value),
+      osImage: els.vmOs.value,
+    };
+    const data = await apiFetch('/api/vms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    els.vmName.value = '';
+    showAlert(`VM "${data.vm.name}" created on ${data.vm.hostId}`, 'success');
+    await loadAllData();
+  } catch (err) {
+    showAlert(err.message, 'error');
+  }
+});
+
+els.vmsContainer.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-vm-action]');
+  if (!btn) return;
+
+  hideAlert();
+  const action = btn.dataset.vmAction;
+  const vmId = btn.dataset.vmId;
+  const body = { action };
+
+  if (action === 'migrate') {
+    const select = els.vmsContainer.querySelector(`[data-migrate-select="${CSS.escape(vmId)}"]`);
+    body.targetHostId = select ? select.value : '';
+  }
+
+  try {
+    const data = await apiFetch(`/api/vms/${encodeURIComponent(vmId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    const extra = data.migrated ? ` (auto-migrated to ${data.vm.hostId})` : '';
+    showAlert(`VM "${data.vm.name}" ${action} succeeded${extra}`, 'success');
+    await loadAllData();
+  } catch (err) {
+    showAlert(err.message, 'error');
+  }
+});
+
+// Initialize on load
+renderAuthState();
